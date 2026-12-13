@@ -7,22 +7,41 @@ This guide walks you through finding and solving the most common issues: failed 
 
 ---
 
+## Table of Contents
+1. [Quick-Reference Filter Cheat Sheet](#quick-reference-filter-cheat-sheet)
+2. [Quick Setup & Pro UI Tips](#0-quick-setup--prepare-in-2-minutes)
+3. [Connection Never Starts (Handshake Failure)](#1-connection-never-starts--handshake-failure-no-syn-ack)
+4. [Packet Loss & Retransmissions](#2-packet-loss--retransmissions-lag-buffering-retries)
+5. [Duplicate ACKs & Out-of-Order Packets](#3-duplicate-acks--out-of-order-packets)
+6. [Zero Window & Window Full (Receiver Bottleneck)](#4-zero-window--window-full--receiver-bottleneck)
+7. [TCP Reset (RST) Analysis](#5-tcp-reset-rst--sudden-connection-kill)
+8. [Slow Performance & BDP Limits](#6-slow-performance-without-obvious-errors--bdp--window-limit)
+9. [Connection Teardown (FIN Hangs & CLOSE_WAIT)](#7-connection-teardown-issues--fin-hangs--half-open-connections)
+10. [Advanced Wireshark Caveats & Offloading](#8-advanced-wireshark-caveats--hardware-offload)
+11. [CLI Quick Capture (`tcpdump` & `tshark`)](#9-cli-quick-capture--tshark--tcpdump)
+12. [Additional Important TCP Filters](#10-additional-important-tcp-issues--filters)
+13. [Essential Graphs & Troubleshooting Workflow](#11-essential-wireshark-graphs--views)
+
+---
+
 ## Quick-Reference Filter Cheat Sheet
 
-| Problem | Wireshark Filter |
+| Problem / Category | Wireshark Display Filter |
 |---|---|
-| All TCP issues at once | `tcp.analysis.flags` |
-| Retransmissions | `tcp.analysis.retransmission` |
-| Fast retransmissions | `tcp.analysis.fast_retransmission` |
-| Zero window | `tcp.analysis.zero_window` |
-| Resets | `tcp.flags.reset == 1` |
-| Duplicate ACKs | `tcp.analysis.duplicate_ack` |
-| Out of order | `tcp.analysis.out_of_order` |
-| Keep-alive probes | `tcp.analysis.keep_alive` |
-| Lost segments | `tcp.analysis.lost_segment` |
-| Spurious retransmissions | `tcp.analysis.spurious_retransmission` |
-| Port reused too soon | `tcp.analysis.port_reused` |
-| SYN retransmissions only | `tcp.flags.syn == 1 && tcp.analysis.retransmission` |
+| **All TCP issues at once** | `tcp.analysis.flags` |
+| **Retransmissions (All)** | `tcp.analysis.retransmission` |
+| **Fast Retransmissions** | `tcp.analysis.fast_retransmission` |
+| **Timeout Retransmissions** | `tcp.analysis.timeout_retransmission` |
+| **Spurious Retransmissions** | `tcp.analysis.spurious_retransmission` |
+| **Zero Window** | `tcp.analysis.zero_window` |
+| **Window Full** | `tcp.analysis.window_full` |
+| **TCP Resets** | `tcp.flags.reset == 1` |
+| **Duplicate ACKs** | `tcp.analysis.duplicate_ack` |
+| **Out-of-Order Packets** | `tcp.analysis.out_of_order` |
+| **Keep-Alive Probes** | `tcp.analysis.keep_alive` |
+| **Lost Segments** | `tcp.analysis.lost_segment` |
+| **SYN Retransmissions (Handshake)** | `tcp.flags.syn == 1 && tcp.analysis.retransmission` |
+| **TLS Alert / Encryption Errors** | `tls.alert_message` |
 
 > **Tip**: All filters above are *display* filters — they work on live captures AND saved `.pcapng` files. They are not capture filters.
 
@@ -42,25 +61,25 @@ This guide walks you through finding and solving the most common issues: failed 
 4. **Stop & save**  
    → Click red square to stop → File → Save As → choose `.pcapng` format (better than `.pcap`)
 
-5. **Enable powerful analysis features**  
-   → Edit → Preferences → Protocols → TCP  
-   → Tick both:
-   - Analyze TCP sequence numbers
-   - Relative sequence numbers
+5. **Enable powerful analysis features & customize columns**  
+   - Go to **Edit → Preferences → Protocols → TCP**  
+     - Tick both:
+       - Analyze TCP sequence numbers
+       - Relative sequence numbers
+   - Go to **Edit → Preferences → Columns** and add:
+     - **Delta Time**: Type `Custom`, Field `frame.time_delta`, Description `Delta Time`
+     - **TCP Window Size**: Type `Custom`, Field `tcp.window_size`, Description `Win Size`
 
 6. **Your #1 filter**  
    → In the filter bar type: `tcp.analysis.flags` → press Enter  
    → This instantly shows almost every problem Wireshark automatically detects (red/yellow icons)  
-   → Works on saved files too — not just live captures
 
 7. **Open the summary view**  
    → Analyze → Expert Information → expand red/yellow sections for prioritized issues
 
 > ⚠️ **Capture position matters**: Captures taken at the client vs. the server will look different. That asymmetry is diagnostic information, not noise — it tells you which side of the connection is causing the problem. When in doubt, capture on both ends simultaneously.
 
-> ⚠️ **Encrypted traffic (TLS/HTTPS)**: If payload looks garbled or unreadable, the connection is likely TLS-encrypted. To decrypt: Edit → Preferences → Protocols → TLS → add your RSA private key or pre-master secret log file. Without keys, you can still analyze TCP behavior (retransmissions, resets, window issues) — just not the application data.
-
-Now let's go through every major TCP problem one by one.
+> ⚠️ **Encrypted traffic (TLS/HTTPS)**: If payload looks garbled or unreadable, the connection is TLS-encrypted. To decrypt: Edit → Preferences → Protocols → TLS → add your RSA private key or pre-master secret log file (`SSLKEYLOGFILE`). Without keys, you can still analyze TCP behavior (retransmissions, resets, window issues) — just not application data.
 
 ---
 
@@ -139,7 +158,6 @@ No.   Time      Source            Destination       Protocol  Length  Info
 - Update NIC drivers
 - Tip: BBR congestion control recovers faster than Cubic on lossy paths  
   → Linux: `modprobe tcp_bbr && sysctl net.ipv4.tcp_congestion_control=bbr`  
-  → Note: `modprobe tcp_bbr` may be required first on some distros (kernel 4.9+)
 
 ---
 
@@ -153,15 +171,6 @@ Packets arrive out of order (multi-path routing, load balancers, ECMP, Wi-Fi roa
 
 **How to spot**  
 Filter: `tcp.analysis.duplicate_ack` or `tcp.analysis.out_of_order`
-
-**Example**
-```
-No.   Time      Source            Destination       Protocol  Length  Info
-30    6.200000  Server            Client            TCP       60      ... [ACK] Seq=1 Ack=2921 ... (Dup #1)
-31    6.200300  Server            Client            TCP       60      [TCP Dup ACK 30#2] ...
-32    6.200600  Server            Client            TCP       60      [TCP Dup ACK 30#3] ...
-33    6.201000  Client            Server            TCP       1514    [TCP Fast Retransmission] Seq=2921 ...
-```
 
 **Fix & Notes**
 - Check network path for reordering (SD-WAN, multi-WAN routers, ECMP)
@@ -181,22 +190,11 @@ Receiver's TCP buffer is full → application not reading data fast enough (slow
 **How to spot**  
 Filter: `tcp.analysis.zero_window || tcp.analysis.window_full || tcp.analysis.zero_window_probe`
 
-**Example**
-```
-No.   Time      Source            Destination       Protocol  Length  Info
-40    10.500000 Server            Client            TCP       60      ... [ACK] Seq=10001 Ack=10001 Win=0 [TCP Zero Window]
-41    11.000000 Client            Server            TCP       66      ... [PSH, ACK] Seq=10001 ... [TCP Zero Window Probe]
-42    11.500000 Server            Client            TCP       60      ... [ACK] Win=0 [TCP Zero Window]
-43    12.000000 Client            Server            TCP       66      ... [TCP Zero Window Probe]
-```
-*Sender probes every ~500ms waiting for receiver to open its window. Transfer is completely stalled.*
-
 **Fix**
 - On receiving side: increase TCP receive buffer
-  - Linux: `sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216"` (last value = max buffer)
-  - Windows: `netsh int tcp set global autotuninglevel=normal` (re-enables auto-tuning if disabled)
+  - Linux: `sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216"`
+  - Windows: `netsh int tcp set global autotuninglevel=normal`
 - Optimize app: use asynchronous reads, larger application-level buffers
-- Profile the receiving application — if disk I/O or CPU is saturated, that's the real bottleneck
 
 ---
 
@@ -211,21 +209,10 @@ Application error, port no longer open, firewall/security device terminates conn
 **How to spot**  
 Filter: `tcp.flags.reset == 1`
 
-**Example**
-```
-No.   Time      Source            Destination       Protocol  Length  Info
-50    15.800000 Client            Server            TCP       60      ... [RST, ACK] Seq=20001 Ack=20001 Win=0 Len=0
-```
-
 **Key diagnostic question: who sent the RST?**
-- RST from **server IP** → server rejected the connection (port closed, app crashed, backlog full)
+- RST from **server IP** → server rejected connection (port closed, app crashed, backlog full)
 - RST from **client IP** → client aborted (app closed socket, OS cleanup)
-- RST from a **third IP** (or unexpected mid-stream) → middlebox (firewall, IPS, DPI, load balancer) is terminating the connection
-
-**Fix**
-- Check application logs on both client and server
-- Review firewall / antivirus / WAF rules
-- If RST appears mid-stream from a middlebox: check idle timeout settings, DPI inspection rules, load balancer connection limits
+- RST from a **third IP** (mid-stream) → middlebox (firewall, IPS, DPI, load balancer) terminating connection
 
 ---
 
@@ -235,151 +222,87 @@ No.   Time      Source            Destination       Protocol  Length  Info
 No retransmissions, no resets, but throughput far below link speed (e.g., 5 Mbps on a gigabit line).
 
 **Why**  
-TCP can only have a certain amount of unacknowledged data "in flight" at once, limited by the receiver window size. On high-latency links, if the window is small, the pipe stays mostly empty.
+TCP unacknowledged data in flight is limited by the window size. On high-latency links, small windows leave the pipe empty.
 
 **Formula**: `BDP = Bandwidth (bits/s) × RTT (seconds)`  
-Example: 1 Gbps link with 100ms RTT = 12.5 MB must be in flight to saturate the link. If window is only 64 KB, you'll get ~5 Mbps regardless of link speed.
-
-**How to spot**
-- Statistics → TCP Stream Graphs → Throughput → flat/low curve that never ramps up
-- Time-Sequence (Stevens) → shallow slope = slow throughput
-- Time-Sequence (tcptrace) → receiver window line stays flat or small
-- Window Scaling graph → small or shrinking receiver window = bottleneck confirmed
-
-**Packet Example**
-```
-No.   Time      Source            Destination       Protocol  Length  Info
-60    0.000000  Client            Server            TCP       66      [SYN] Seq=0 Win=65535 Len=0 MSS=1460 WS=1
-61    0.100000  Server            Client            TCP       66      [SYN, ACK] Seq=0 Ack=1 Win=65535 Len=0 WS=1
-62    0.200000  Client            Server            TCP       1514    [PSH, ACK] Seq=1 Len=1460
-63    0.201000  Client            Server            TCP       1514    [PSH, ACK] Seq=1461 Len=1460
-64    0.202000  Client            Server            TCP       66      [ACK] — window exhausted, sender must wait
-65    0.300000  Server            Client            TCP       60      [ACK] Ack=2921 Win=65535
-```
-*Window scaling factor of 1 (WS=1) means no scaling — max window 65KB. On a 100ms RTT link, throughput is capped at ~5 Mbps even on gigabit hardware.*
+Example: 1 Gbps link with 100ms RTT = 12.5 MB must be in flight to saturate the link. If window is only 64 KB, you get ~5 Mbps.
 
 **Fix**
-- Ensure Window Scaling is negotiated during handshake (default in modern OS — check SYN/SYN-ACK options)
-- Increase send/receive buffers (see Section 4 commands)
-- Enable BBR congestion control (see Section 2)
-- If window scaling is absent: check for middleboxes stripping TCP options, or legacy OS/NIC settings
+- Ensure Window Scaling is negotiated during handshake (check SYN/SYN-ACK options)
+- Increase send/receive buffers and enable BBR congestion control
 
 ---
 
 ## 7. Connection Teardown Issues – FIN Hangs & Half-Open Connections
 
 **Symptom**  
-Connection appears closed to the application but sockets linger in `FIN_WAIT` or `CLOSE_WAIT` state. Port exhaustion, resource leaks, or reconnection failures follow.
+Connection appears closed to app but sockets linger in `FIN_WAIT` or `CLOSE_WAIT` state.
 
 **Why**  
-Normal TCP close requires a four-way FIN handshake. If one side never sends or acknowledges a FIN, the connection stays half-open indefinitely.
+Normal TCP close requires a four-way FIN handshake. If one side never sends or acknowledges a FIN, the connection stays half-open.
 
 **How to spot**  
-Filter: `tcp.flags.fin == 1`
-
-Check socket state on Linux: `ss -tan | grep -E 'FIN_WAIT|CLOSE_WAIT'`  
-Check on Windows: `netstat -an | findstr "FIN_WAIT\|CLOSE_WAIT"`
-
-**Packet Example – Clean Close**
-```
-No.   Time      Source            Destination       Protocol  Length  Info
-70    20.000000 Client            Server            TCP       60      [FIN, ACK] Seq=5001 Ack=3001
-71    20.001000 Server            Client            TCP       60      [ACK] Ack=5002
-72    20.002000 Server            Client            TCP       60      [FIN, ACK] Seq=3001 Ack=5002
-73    20.003000 Client            Server            TCP       60      [ACK] Ack=3002
-```
-*Four packets, clean close. Both sides confirm the end.*
-
-**Packet Example – Half-Open (FIN never answered)**
-```
-No.   Time      Source            Destination       Protocol  Length  Info
-74    20.000000 Client            Server            TCP       60      [FIN, ACK] Seq=5001
-75    20.001000 Server            Client            TCP       60      [ACK] Ack=5002
-— no FIN from server ever arrives —
-```
-*Server ACKs the client FIN but never sends its own. Client socket stays in FIN_WAIT_2. Server socket stays in CLOSE_WAIT — typically a bug in the server application.*
-
-**Fix**
-- `CLOSE_WAIT` on server = application bug — server code is not closing the socket after receiving FIN
-- `FIN_WAIT_2` lingering = set TCP keepalive or `tcp_fin_timeout` on Linux: `sysctl -w net.ipv4.tcp_fin_timeout=30`
-- Review application logic for missing `socket.close()` calls
+Filter: `tcp.flags.fin == 1`  
+Linux: `ss -tan | grep -E 'FIN_WAIT|CLOSE_WAIT'`  
+Windows: `netstat -an | findstr "FIN_WAIT\|CLOSE_WAIT"`
 
 ---
 
-## 8. Additional Important TCP Issues & Filters
+## 8. Advanced Wireshark Caveats & Hardware Offload
 
-**Keep-Alive / Probes**  
-Filter: `tcp.analysis.keep_alive`  
-→ Long-idle connections send probes to detect dead peers. Normal behavior — only a concern if excessive.
+When inspecting captures, beware of these common gotchas:
 
-**Previous segment not captured**  
-Filter: `tcp.analysis.lost_segment`  
-→ ⚠️ **Common false positive**: This fires at the *start* of any capture because Wireshark joins mid-stream and hasn't seen earlier packets. If it only appears in the first few packets, ignore it. If it appears throughout a capture, there is real packet loss upstream of your capture point.
+1. **TCP Checksum Errors (`[TCP Checksum Incorrect]`)**  
+   - **Why you see it**: Modern network interface cards (NICs) use **Large Send Offload (LSO)**, **Large Receive Offload (LRO)**, and **Checksum Offload**. The OS hands raw uncalculated packets to the NIC, which calculates checksums in hardware *after* Wireshark captures them on the outbound path (or before checksums are computed on inbound).
+   - **How to verify**: If you capture on loopback or outbound local interface, checksum errors are almost always false positives due to offloading. To test, disable offload temporarily (`ethtool -K eth0 tx off rx off` on Linux) or check if packets are accepted by the remote end.
 
-**Port reused too soon**  
-Filter: `tcp.analysis.port_reused`  
-→ Old connection still lingering → new connection on same port conflicts. Often seen after rapid reconnections.
-
-**TCP Completeness**  
-Filter: `tcp.completeness`  
-→ Bitmask shows whether handshake (7), data transfer (15+), and FIN/RST close are all present in the capture. Useful for verifying you captured the full session.
-
-**Spurious Retransmissions**  
-Filter: `tcp.analysis.spurious_retransmission`  
-→ Unnecessary resend — the original packet actually arrived, just late. Usually caused by aggressive RTO timers or high jitter. Not true packet loss.
+2. **TCP Segmentation Offload (TSO)**  
+   - You may see packets larger than the MTU (e.g., 64,000 bytes) in a capture. This is normal NIC offloading; the physical network will slice them into standard MTU frames (1500 bytes) downstream.
 
 ---
 
-## 9. Essential Wireshark Graphs & Views
+## 9. CLI Quick Capture (`tshark` & `tcpdump`)
 
-Statistics → TCP Stream Graphs (right-click any packet in a stream → choose graph type):
+When troubleshooting remote servers via SSH where Wireshark GUI isn't available:
+
+### Linux (`tcpdump`)
+- **Capture HTTP/HTTPS traffic on port 443 to a file**:
+  ```bash
+  sudo tcpdump -i eth0 -nn -s0 -w capture.pcapng port 443
+  ```
+- **Capture with packet count and timestamp**:
+  ```bash
+  sudo tcpdump -i any -nn -tttt "tcp[tcpflags] & (tcp-rst) != 0"
+  ```
+  *(Captures all TCP RST packets instantly)*
+
+### CLI Wireshark Analysis (`tshark`)
+- **Find top talkers / retransmissions in a saved pcap without GUI**:
+  ```bash
+  tshark -r capture.pcapng -Y "tcp.analysis.retransmission" -T fields -e ip.src -e ip.dst -e tcp.stream
+  ```
+
+---
+
+## 10. Additional Important TCP Issues & Filters
+
+- **Keep-Alive / Probes**: `tcp.analysis.keep_alive`
+- **Previous segment not captured**: `tcp.analysis.lost_segment` (⚠️ Fires at start of mid-stream captures — normal artifact).
+- **Port reused too soon**: `tcp.analysis.port_reused`
+- **TCP Completeness**: `tcp.completeness` (Bitmask showing full lifecycle: handshake + data + close).
+- **Spurious Retransmissions**: `tcp.analysis.spurious_retransmission` (Packet arrived late; aggressive RTO timer fired unnecessarily).
+
+---
+
+## 11. Essential Wireshark Graphs & Views
+
+Statistics → TCP Stream Graphs (right-click packet in stream):
 
 | Graph | What to look for |
 |---|---|
-| **Time-Sequence (Stevens)** | Slope = throughput. Steep and steady = healthy. Flat sections = stall. |
-| **Time-Sequence (tcptrace)** | Adds receiver window line. Window shrinking = receiver bottleneck. |
-| **Throughput** | Actual speed over time. Flat line well below link speed = BDP/window problem. |
-| **Round Trip Time** | Spikes = delay or jitter. Climbing RTT = congestion building. |
-| **Window Scaling** | Window drops to zero = zero-window event (see Section 4). |
-
-Other useful views:
-- Statistics → Conversations → TCP tab → sort by Bytes, Retransmissions, or Duration
-- Statistics → IO Graph → add filter `tcp.analysis.retransmission` to plot error rate over time
-
----
-
-## 10. Troubleshooting Workflow
-
-**Start here every time:**
-
-```
-1. Apply filter: tcp.analysis.flags
-         |
-         ├── Results found?
-         │     |
-         │     ├── Open: Analyze → Expert Information
-         │     │     |
-         │     │     ├── RST packets?          → Section 5
-         │     │     ├── Zero Window?          → Section 4
-         │     │     ├── Retransmissions?      → Section 2
-         │     │     ├── Duplicate ACKs?       → Section 3
-         │     │     └── SYN retransmissions?  → Section 1
-         │     |
-         │     └── Focus on RED items first, then YELLOW
-         |
-         └── No results / errors look fine but still slow?
-               → Section 6 (silent BDP bottleneck)
-               → Check Statistics → TCP Stream Graphs → Throughput
-```
-
-**Step-by-step:**
-1. Apply `tcp.analysis.flags` → scan for highlighted packets
-2. Open Expert Information → focus on highest-severity (red) items first
-3. Statistics → Conversations → TCP → find stream with high retransmissions or low throughput
-4. Right-click a packet in that stream → Follow → TCP Stream
-5. Right-click again → TCP Stream Graphs → Throughput / Time-Sequence
-6. **Capture on both client and server sides** — asymmetry between captures pinpoints which side or which network segment is responsible
-7. Modern apps note: Many use QUIC (UDP-based) → TCP analysis won't apply, but TCP retransmissions remain visible at transport layer for non-QUIC connections
+| **Time-Sequence (Stevens)** | Slope = throughput. Steep/steady = healthy. Flat = stall. |
+| **Time-Sequence (tcptrace)** | Adds receiver window line. Shrinking window = bottleneck. |
+| **Round Trip Time** | Spikes = delay/jitter. Climbing RTT = congestion. |
 
 ---
 
